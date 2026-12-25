@@ -622,7 +622,17 @@ impl StateMachineServices {
         let session = self.session_manager.get_session(session_id, false).await?;
         let prompt = agent_visible_message_text(&message);
         self.runtime.steer(session_id, message).await;
-        self.emit_user_prompt_submit(&session, prompt).await;
+        let contexts = self.emit_user_prompt_submit(&session, prompt).await;
+        if !contexts.is_empty() {
+            self.runtime
+                .steer(
+                    session_id,
+                    Message::user()
+                        .with_text(contexts.join("\n\n"))
+                        .agent_only(),
+                )
+                .await;
+        }
         Ok(())
     }
 
@@ -869,12 +879,14 @@ impl StateMachineServices {
         };
         let session = self.session_manager.get_session(session_id, false).await?;
         if let Some(Backend::Agent(agent)) = self.providers.pinned(&session).await {
-            return agent
+            let answered = agent
                 .agent
                 .answer_permission(request_id, permission)
                 .await
                 .then_some(())
                 .ok_or_else(stale);
+            answered?;
+            return Ok(());
         }
         let state_machine_permission = if permission == Permission::Cancel {
             Permission::DenyOnce
@@ -1294,6 +1306,11 @@ impl StateMachineServices {
                                 turn_guard.state().register_request(request_id);
                                 has_confirmations = true;
                             }
+                        }
+                        if let AgentEvent::Message(message) = &event {
+                            services
+                                .emit_action_required_hooks(&session_config.id, message)
+                                .await;
                         }
                         yield event;
                     }

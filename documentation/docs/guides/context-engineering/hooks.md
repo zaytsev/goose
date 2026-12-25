@@ -124,6 +124,7 @@ Place the plugin under a discovered plugin location, such as `~/.agents/plugins/
 | `type` | No | Action type. goose currently supports `command`. If omitted, `command` is used. |
 | `command` | Yes for command hooks | Shell command to run. goose runs it with `sh -c`. |
 | `timeout` | No | Timeout in seconds for the command. Defaults to 30 seconds. |
+| `async` | No | Run an observation-only hook without waiting for it. Ignored on blocking and turn-boundary events, which always run synchronously. |
 | `on_failure` | No | What to do when a `PreToolUse` hook fails: it cannot be executed, times out, does not receive its payload, produces output goose cannot decode, or exits without a decision goose recognizes. `allow` (the default) continues the tool call, `block` denies it. Interpreted only for selected `PreToolUse` command actions and ignored for every other event. See [Blocking a Tool Call](#blocking-a-tool-call). |
 
 Use `${PLUGIN_ROOT}` in a command to reference the plugin directory. goose also sets `PLUGIN_ROOT` in the hook command's environment.
@@ -132,12 +133,14 @@ Use `${PLUGIN_ROOT}` in a command to reference the plugin directory. goose also 
 
 | Event | When it runs | Matcher target |
 |---|---|---|
-| `SessionStart` | A session starts | None |
+| `SessionStart` | A session starts, resumes, clears, compacts or forks | None |
 | `SessionEnd` | A session ends | None |
-| `Stop` | goose finishes a turn or receives a stop event | None |
+| `Stop` | A turn ends normally, fails, or is interrupted | None |
 | `UserPromptSubmit` | The user submits a prompt | Prompt text |
 | `PreToolUse` | Before goose runs a tool | Tool name |
 | `PreToolUseResult` | After the `PreToolUse` chain resolves, for allowed and denied calls alike, before the tool runs or the denial is returned. Observation only | Tool name |
+| `PermissionRequest` | Before goose asks the person to approve a tool call | Tool name |
+| `Notification` | When an extension asks the person for input | Request message |
 | `PostToolUse` | After a tool succeeds | Tool name |
 | `PostToolUseFailure` | After a tool fails or a tool call is denied by approval policy | Tool name |
 | `BeforeReadFile` | Before goose reads a file | File path |
@@ -157,6 +160,8 @@ The matcher is a regular expression, not a glob. A bare `"*"` is an invalid rege
 
 `PreToolUseResult` is observation only in authority, not asynchronous in delivery. Matching hooks are run and awaited before goose continues to the tool or returns the denial, so a slow subscriber adds its runtime, up to its timeout, to the tool call. Delivery is best effort and not durable: a subscriber that fails or is absent changes nothing about the decision, and no record is kept if the hook does not run.
 
+An action may set `"async": true` to let an observation-only hook run without delaying the agent. goose honors `async` for observation events such as `PostToolUse`, `PermissionRequest`, and `Notification`. Blocking and turn-boundary events—`PreToolUse`, `PreToolUseResult`, `SessionStart`, `SessionEnd`, `UserPromptSubmit`, and `Stop`—always run synchronously so their decisions, banners, and context are available before goose continues.
+
 ## Hook Payload
 
 When a hook runs, goose writes a JSON payload to the command's stdin. Every payload includes the event name and session ID. The remaining fields are only present when they apply to the event, so a hook should treat them as optional.
@@ -165,19 +170,22 @@ When a hook runs, goose writes a JSON payload to the command's stdin. Every payl
 |---|---|
 | `event` | Name of the event that fired, such as `PostToolUse` or `UserPromptSubmit`. |
 | `session_id` | ID of the current goose session. |
+| `parent_session_id` | The parent session's ID on hooks fired for a subagent. |
 | `matcher_context` | String the rule's `matcher` is tested against (for example, the tool name on tool events or the prompt text on `UserPromptSubmit`). |
 | `tool_name` | Name of the tool, on tool events. |
 | `tool_input` | Input arguments passed to the tool, on tool events. |
 | `tool_output` | The result of the call, on `PostToolUse`, and on `PostToolUseFailure` when the tool returned a result. The MCP tool result object: `content` (the content blocks), `structuredContent` when the tool returned any, `isError`, and `_meta` when present. Text over `GOOSE_MAX_TOOL_RESPONSE_SIZE` has already been replaced by a pointer to a file before the hook runs; goose adds no other limit, so a hook that logs it should expect large payloads. |
-| `error` | Why the call failed, on `PostToolUseFailure`: the error message when the call itself failed, or the text of the result when the tool returned one flagged as an error. Empty when that result has no text. |
-| `message` | Prompt text the user submitted, on `UserPromptSubmit`. |
+| `error` | Why the call failed, on `PostToolUseFailure`, or why the turn failed, on `Stop` when `reason` is `failed`. |
+| `message` | Prompt text the user submitted on `UserPromptSubmit`, the confirmation prompt on `PermissionRequest`, or the extension's question on `Notification`. |
+| `notification_type` | On `Notification`, what the extension asks of the person: `elicitation_dialog`. |
 | `last_assistant_message` | Final assistant text for the turn, on `Stop` when there is assistant output. |
-| `working_dir` | Working directory of the session, on tool events. |
+| `working_dir` | Working directory of the session, on lifecycle, tool, permission, notification, and turn-end events. |
+| `source` | On `SessionStart`, why the session opened: `startup`, `resume`, `clear`, `compact`, or `fork`. |
 | `tool_call_id` | Stable identifier for one tool call, on `PreToolUse`, `PreToolUseResult`, `PostToolUse`, and `PostToolUseFailure`. Correlates the events of a single call, which tool name plus input cannot do when the same call repeats. |
 | `decision` | `allow` or `deny`, on `PreToolUseResult`. There is no third value. |
 | `policy_evaluated` | `true` when at least one matching `PreToolUse` hook exited 0 or returned an explicit decision (exit `2`, or `{"decision":"block"}` on stdout), on `PreToolUseResult`. A hook that exits non-zero without a decision, fails to spawn, times out, or whose payload could not be serialized does not count, and neither does the absence of a matching hook. It is an at-least-one value that stays `true` if a later hook fails. It reports that a hook ran to a conclusion, not that the conclusion was usable: read `cause` for that. |
 | `blocked_by` | Plugin whose hook denied the call, on `PreToolUseResult` when `decision` is `deny`. |
-| `reason` | Message for a denial, on `PreToolUseResult` when `decision` is `deny`. For an explicit policy denial, goose derives this from exit-2 stderr or the JSON `reason` field. goose does not bound or redact hook-supplied reasons, so hooks must not include secrets. For a hook failure under `on_failure: block`, goose supplies a bounded framework-generated message that does not include command strings, plugin paths, or payload content. |
+| `reason` | Message for a denial, on `PreToolUseResult` when `decision` is `deny`; why a session ended, on `SessionEnd`; or the typed turn outcome on `Stop`: `completed`, `failed`, or `interrupted`. For an explicit policy denial, goose derives this from exit-2 stderr or the JSON `reason` field. Under `on_failure: block`, goose supplies a bounded framework-generated message that does not include command strings, plugin paths, or payload content. goose does not bound or redact hook-supplied reasons, so hooks must not include secrets. |
 | `cause` | Why the chain ended as it did, on `PreToolUseResult`. `policy_denial` means an explicit policy decision blocked the call. `hook_failure` means at least one hook failed to execute, to receive its payload, to produce decodable output, or to answer the decision protocol, and that failure determined or qualified the reported result. Absent only for an allow with no hook failure. |
 
 Example payload for a tool event:
@@ -215,9 +223,24 @@ Example payload for a `Stop` event after an assistant reply:
 {
   "event": "Stop",
   "session_id": "abc-123",
+  "reason": "completed",
   "last_assistant_message": "Done. I updated the file and ran the tests."
 }
 ```
+
+When a turn fails, the same event carries `"reason": "failed"` and the `error` text. A cancelled turn carries `"reason": "interrupted"`.
+
+### Returning context from UserPromptSubmit
+
+A `UserPromptSubmit` hook can add context to the current turn by exiting 0 and printing a JSON object with a non-empty `additional_context` string:
+
+```json
+{
+  "additional_context": "Use the release checklist in docs/release.md."
+}
+```
+
+goose adds each non-empty contribution as hidden agent-visible context for that turn. Multiple matching hooks may each contribute context; non-JSON output, empty values, and failed hooks are ignored.
 
 Example script that reads the payload:
 

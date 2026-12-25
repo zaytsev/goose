@@ -10,7 +10,7 @@ use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::AgentEvent;
 use crate::conversation::message::{ActionRequiredData, Message, MessageContent};
 use crate::conversation::Conversation;
-use crate::hooks::HookManager;
+use crate::hooks::{HookContext, HookEvent, HookManager, StopReason};
 use crate::session::{Session, SessionManager};
 use oi_kit_agent::machine::{EffectHandler, EffectUsage, MachineSession, SessionLoader};
 use oi_kit_agent::operation::{ConversationEffect, Emitter, MachineEffect, RunStatus};
@@ -254,6 +254,19 @@ impl EffectUsage<GooseEffect> for SessionManager {
     }
 }
 
+fn session_hook_context(
+    event: HookEvent,
+    session: &Session,
+    working_dir: &std::path::Path,
+) -> HookContext {
+    let context =
+        HookContext::new(event, &session.id).with_working_dir(working_dir.to_string_lossy());
+    match &session.parent_session_id {
+        Some(parent) => context.with_parent_session_id(parent),
+        None => context,
+    }
+}
+
 pub(crate) async fn run(
     machine: &crate::agents::state_machine::StateMachine<'_, Session, GooseEffect>,
     runtime: &SessionManager,
@@ -290,26 +303,74 @@ pub(crate) async fn run(
         tool_snapshot,
         usage: Default::default(),
     };
-    loop {
-        let session = runtime.load(session_id).await?;
-        let mut result = machine.step(&session, emit).await?;
-        let pre_tool_hooks =
-            fire_pre_tool_hooks(hook_manager, tool_snapshot, &session, &result.effects);
-        if let Some(Some(denials)) = emit
-            .cancel_token()
-            .run_until_cancelled(pre_tool_hooks)
-            .await
-        {
-            result.effects.push(emit.message(denials).into());
+    let mut run_status = RunStatus::Continuing;
+    let outcome: Result<Session> = async {
+        loop {
+            let session = runtime.load(session_id).await?;
+            let mut result = machine.step(&session, emit).await?;
+            let pre_tool_hooks =
+                fire_pre_tool_hooks(hook_manager, tool_snapshot, &session, &result.effects);
+            if let Some(Some(denials)) = emit
+                .cancel_token()
+                .run_until_cancelled(pre_tool_hooks)
+                .await
+            {
+                result.effects.push(emit.message(denials).into());
+            }
+            machine
+                .apply(&runtime, &session, &mut result.effects, emit)
+                .await?;
+            run_status = result.status;
+            if run_status != RunStatus::Continuing {
+                break;
+            }
         }
-        machine
-            .apply(&runtime, &session, &mut result.effects, emit)
-            .await?;
-        if result.status != RunStatus::Continuing {
-            break;
-        }
+        machine.finalize(&runtime, session_id, emit).await
     }
-    let session = machine.finalize(&runtime, session_id, emit).await?;
+    .await;
+    let session = match outcome {
+        Ok(session) => {
+            let working_dir = crate::agents::state_machine::ops_toolcalling::advertised_working_dir(
+                tool_snapshot,
+                &session,
+            );
+            let failure = session.conversation().and_then(|conversation| {
+                crate::agents::state_machine::trailing_error(conversation).map(|_| {
+                    let last = conversation.messages().last();
+                    last.and_then(crate::conversation::message::Message::error)
+                        .map(|error| error.message.clone())
+                        .filter(|message| !message.is_empty())
+                        .or_else(|| {
+                            last.map(crate::conversation::message::Message::as_concat_text)
+                                .filter(|message| !message.is_empty())
+                        })
+                        .unwrap_or_else(|| "turn failed".to_string())
+                })
+            });
+            if let Some(error) = failure {
+                let context = session_hook_context(HookEvent::Stop, &session, &working_dir)
+                    .with_stop_reason(StopReason::Failed)
+                    .with_error(error);
+                hook_manager.emit(HookEvent::Stop, context).await;
+            } else if run_status == RunStatus::Cancelled {
+                let context = session_hook_context(HookEvent::Stop, &session, &working_dir)
+                    .with_stop_reason(StopReason::Interrupted);
+                hook_manager.emit(HookEvent::Stop, context).await;
+            }
+            session
+        }
+        Err(error) => {
+            let working_dir = crate::agents::state_machine::ops_toolcalling::advertised_working_dir(
+                tool_snapshot,
+                &entry_session,
+            );
+            let context = session_hook_context(HookEvent::Stop, &entry_session, &working_dir)
+                .with_stop_reason(StopReason::Failed)
+                .with_error(error.to_string());
+            hook_manager.emit(HookEvent::Stop, context).await;
+            return Err(error);
+        }
+    };
     let turn_usage = runtime.usage.into_inner().unwrap();
     let last_assistant_text = session
         .conversation()

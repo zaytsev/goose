@@ -132,7 +132,7 @@ In your first session, goose prompts you to [set up an LLM (Large Language Model
         20260213_9 - react-migration - 2026-02-13 16:20:37 UTC
         ```
 
-        In the output above, `20260213_9` is the session ID. Session IDs use the format `YYYYMMDD_<COUNT>`. Many [goose CLI commands](/docs/guides/goose-cli-commands) let you identify a session by name (`--name` / `-n`) as an alternative to `--session-id`.
+        In the output above, `20260213_9` is the session ID. Generated session IDs use the format `YYYYMMDD_<COUNT>`; you can also choose your own with `--session-id` when starting a session. Many [goose CLI commands](/docs/guides/goose-cli-commands) let you identify a session by name (`--name` / `-n`) as an alternative to `--session-id`.
     </TabItem>
 </Tabs>
 

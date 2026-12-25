@@ -9,7 +9,7 @@ use crate::agents::state_machine::{
 };
 use crate::conversation::message::{Message, SystemNotificationType};
 use crate::conversation::Conversation;
-use crate::hooks::{HookContext, HookDecision, HookEvent, HookManager};
+use crate::hooks::{HookContext, HookDecision, HookEvent, HookManager, StopReason};
 use crate::session::Session;
 
 const DENIED: &str = "denied";
@@ -85,8 +85,13 @@ impl Operation<Session, GooseEffect> for StopHookOperation {
             return not_applicable();
         }
         let context = HookContext::new(HookEvent::Stop, &session.id)
+            .with_stop_reason(StopReason::Completed)
             .with_last_assistant_message(trailing_assistant_text(conversation.messages()))
             .with_working_dir(session.working_dir.to_string_lossy().into_owned());
+        let context = match &session.parent_session_id {
+            Some(parent) => context.with_parent_session_id(parent),
+            None => context,
+        };
         let (reason, plugin) = match self
             .hook_manager
             .emit_blocking(HookEvent::Stop, context)

@@ -13,6 +13,14 @@ use crate::hooks::{HookChainOutcome, HookContext, HookDenial, HookEvent, HookMan
 use crate::session::Session;
 use oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME;
 
+fn hook_context(event: HookEvent, session: &Session, working_dir: &str) -> HookContext {
+    let context = HookContext::new(event, &session.id).with_working_dir(working_dir);
+    match &session.parent_session_id {
+        Some(parent) => context.with_parent_session_id(parent),
+        None => context,
+    }
+}
+
 pub(crate) async fn fire_pre_tool_hooks(
     hook_manager: &HookManager,
     tool_snapshot: &StdMutex<Option<Arc<ToolSnapshot>>>,
@@ -41,7 +49,7 @@ pub(crate) async fn fire_pre_tool_hooks(
                     return None;
                 }
                 let denial =
-                    check_pre_tool_hooks(hook_manager, &session.id, working_dir, request).await?;
+                    check_pre_tool_hooks(hook_manager, session, working_dir, request).await?;
                 tool_span(&tool_call.name, &request.id, &session.id)
                     .record("error.type", denial.error_type);
                 Some((request, denial))
@@ -90,7 +98,7 @@ pub(crate) async fn fire_post_tool_hooks(
             let &request = pending.get(response.id.as_str())?;
             Some(emit_post_tool_hooks(
                 hook_manager,
-                &session.id,
+                session,
                 &working_dir,
                 request,
                 response,
@@ -108,7 +116,7 @@ fn appended_messages(effects: &[GooseEffect]) -> impl Iterator<Item = &Message> 
 
 async fn check_pre_tool_hooks(
     hook_manager: &HookManager,
-    session_id: &str,
+    session: &Session,
     working_dir: &Path,
     request: &ToolRequest,
 ) -> Option<HookDenial> {
@@ -118,10 +126,13 @@ async fn check_pre_tool_hooks(
         .as_ref()
         .map(|arguments| serde_json::Value::Object(arguments.clone()));
     let outcome = if hook_manager.has_hooks(HookEvent::PreToolUse) {
-        let context = HookContext::new(HookEvent::PreToolUse, session_id)
-            .with_tool(tool_call.name.to_string(), tool_input.clone())
-            .with_tool_call_id(&request.id)
-            .with_working_dir(working_dir.to_string_lossy().to_string());
+        let context = hook_context(
+            HookEvent::PreToolUse,
+            session,
+            &working_dir.to_string_lossy(),
+        )
+        .with_tool(tool_call.name.to_string(), tool_input.clone())
+        .with_tool_call_id(&request.id);
         hook_manager
             .emit_blocking_with_outcome(HookEvent::PreToolUse, context)
             .await
@@ -134,7 +145,7 @@ async fn check_pre_tool_hooks(
     // hook emission: a subscriber that fails or is absent changes nothing.
     emit_pre_tool_use_result(
         hook_manager,
-        session_id,
+        session,
         working_dir,
         &request.id,
         &tool_call.name,
@@ -150,7 +161,7 @@ async fn check_pre_tool_hooks(
         hook_manager,
         &tool_call.name,
         tool_input.as_ref(),
-        session_id,
+        session,
         working_dir,
     )
     .await;
@@ -161,7 +172,7 @@ async fn check_pre_tool_hooks(
 /// no veto: the decision has already been made by the time this runs.
 async fn emit_pre_tool_use_result(
     hook_manager: &HookManager,
-    session_id: &str,
+    session: &Session,
     working_dir: &Path,
     tool_call_id: &str,
     tool_name: &str,
@@ -171,11 +182,14 @@ async fn emit_pre_tool_use_result(
     if !hook_manager.has_hooks(HookEvent::PreToolUseResult) {
         return;
     }
-    let context = HookContext::new(HookEvent::PreToolUseResult, session_id)
-        .with_tool(tool_name.to_string(), tool_input.cloned())
-        .with_tool_call_id(tool_call_id)
-        .with_working_dir(working_dir.to_string_lossy().to_string())
-        .with_pre_tool_use_outcome(outcome);
+    let context = hook_context(
+        HookEvent::PreToolUseResult,
+        session,
+        &working_dir.to_string_lossy(),
+    )
+    .with_tool(tool_name.to_string(), tool_input.cloned())
+    .with_tool_call_id(tool_call_id)
+    .with_pre_tool_use_outcome(outcome);
     hook_manager.emit_pre_tool_use_result(context).await;
 }
 
@@ -183,7 +197,7 @@ async fn emit_extended_pre_hooks(
     hook_manager: &HookManager,
     tool_name: &str,
     tool_input: Option<&serde_json::Value>,
-    session_id: &str,
+    session: &Session,
     working_dir: &Path,
 ) {
     let (event, matcher) = match categorize_tool(tool_name) {
@@ -201,7 +215,7 @@ async fn emit_extended_pre_hooks(
         emit_with_matcher(
             hook_manager,
             event,
-            session_id,
+            session,
             working_dir,
             matcher,
             tool_name,
@@ -213,7 +227,7 @@ async fn emit_extended_pre_hooks(
 
 async fn emit_post_tool_hooks(
     hook_manager: &HookManager,
-    session_id: &str,
+    session: &Session,
     working_dir: &Path,
     request: &ToolRequest,
     response: &ToolResponse,
@@ -230,7 +244,7 @@ async fn emit_post_tool_hooks(
         .map(|arguments| serde_json::Value::Object(arguments.clone()));
     let event = emit_post_tool_use(
         hook_manager,
-        session_id,
+        session,
         &working_dir.to_string_lossy(),
         &tool_call.name,
         &request.id,
@@ -243,7 +257,7 @@ async fn emit_post_tool_hooks(
             hook_manager,
             &tool_call.name,
             tool_input.as_ref(),
-            session_id,
+            session,
             working_dir,
         )
         .await;
@@ -254,7 +268,7 @@ async fn emit_extended_post_hooks(
     hook_manager: &HookManager,
     tool_name: &str,
     tool_input: Option<&serde_json::Value>,
-    session_id: &str,
+    session: &Session,
     working_dir: &Path,
 ) {
     let (event, matcher) = match categorize_tool(tool_name) {
@@ -272,7 +286,7 @@ async fn emit_extended_post_hooks(
         emit_with_matcher(
             hook_manager,
             event,
-            session_id,
+            session,
             working_dir,
             matcher,
             tool_name,
@@ -288,7 +302,7 @@ async fn emit_extended_post_hooks(
 /// as does a transport error.
 async fn emit_post_tool_use(
     hook_manager: &HookManager,
-    session_id: &str,
+    session: &Session,
     working_dir: &str,
     tool_name: &str,
     tool_call_id: &str,
@@ -300,10 +314,9 @@ async fn emit_post_tool_use(
         _ => HookEvent::PostToolUseFailure,
     };
     if hook_manager.has_hooks(event) {
-        let mut context = HookContext::new(event, session_id)
+        let mut context = hook_context(event, session, working_dir)
             .with_tool(tool_name.to_string(), tool_input.cloned())
-            .with_tool_call_id(tool_call_id)
-            .with_working_dir(working_dir.to_string());
+            .with_tool_call_id(tool_call_id);
         if let Ok(result) = result {
             if let Ok(output) = serde_json::to_value(result) {
                 context = context.with_tool_output(output);
@@ -360,7 +373,7 @@ fn string_argument(input: &serde_json::Value, keys: &[&str]) -> Option<String> {
 async fn emit_with_matcher(
     hook_manager: &HookManager,
     event: HookEvent,
-    session_id: &str,
+    session: &Session,
     working_dir: &Path,
     matcher: String,
     tool_name: &str,
@@ -369,9 +382,8 @@ async fn emit_with_matcher(
     if !hook_manager.has_hooks(event) {
         return;
     }
-    let mut context = HookContext::new(event, session_id)
-        .with_tool(tool_name.to_string(), tool_input)
-        .with_working_dir(working_dir.to_string_lossy().to_string());
+    let mut context = hook_context(event, session, &working_dir.to_string_lossy())
+        .with_tool(tool_name.to_string(), tool_input);
     context.matcher_context = Some(matcher);
     hook_manager.emit(event, context).await;
 }

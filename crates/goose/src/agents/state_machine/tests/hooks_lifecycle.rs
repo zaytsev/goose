@@ -385,6 +385,92 @@ async fn session_prompt_and_tool_hooks_fire_at_their_boundaries() -> Result<()> 
     Ok(())
 }
 
+#[tokio::test]
+async fn user_prompt_submit_context_is_injected_but_hidden_from_the_user() -> Result<()> {
+    let env = HookTestEnv::new(
+        "UserPromptSubmit",
+        "#!/bin/sh\nprintf '%s' '{\"additional_context\":\"remember the release checklist\"}'\n",
+    );
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(env.hook_manager());
+    api.on("hello").reply("done");
+
+    let result = pipeline.run(["hello"]).await?;
+
+    assert!(api.calls()[0].input_contains("remember the release checklist"));
+    let messages = result.conversation().messages();
+    assert!(messages.iter().any(|message| {
+        message.is_agent_visible()
+            && !message.is_user_visible()
+            && message.as_concat_text() == "remember the release checklist"
+    }));
+    assert!(!messages.iter().any(|message| {
+        message.is_user_visible() && message.as_concat_text().contains("release checklist")
+    }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_completed_turn_emits_stop_with_completed_reason() -> Result<()> {
+    let env = HookTestEnv::new("Stop", RECORD_AND_ALLOW_SCRIPT);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(env.hook_manager());
+    api.on("hello").reply("finished");
+
+    pipeline.run(["hello"]).await?;
+
+    let payloads = env.payloads();
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0]["event"], "Stop");
+    assert_eq!(payloads[0]["reason"], "completed");
+    assert_eq!(payloads[0]["last_assistant_message"], "finished");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cancelled_turn_emits_stop_with_interrupted_reason() -> Result<()> {
+    let env = HookTestEnv::new("Stop", RECORD_AND_ALLOW_SCRIPT);
+    let (pipeline, _api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(env.hook_manager());
+    let session_id = pipeline.session().await?.id;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+
+    pipeline.run_with_cancel("never started", cancel).await?;
+
+    let payloads = env.payloads();
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0]["event"], "Stop");
+    assert_eq!(payloads[0]["session_id"], session_id);
+    assert_eq!(payloads[0]["reason"], "interrupted");
+    assert!(payloads[0]["working_dir"].as_str().is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_turn_emits_stop_with_failed_reason() -> Result<()> {
+    let env = HookTestEnv::new("Stop", RECORD_AND_ALLOW_SCRIPT);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(env.hook_manager());
+    let session_id = pipeline.session().await?.id;
+    api.on("fail").server_error("upstream failed");
+
+    pipeline
+        .run_with_cancel("fail", tokio_util::sync::CancellationToken::new())
+        .await?;
+
+    let payloads = env.payloads();
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0]["event"], "Stop");
+    assert_eq!(payloads[0]["session_id"], session_id);
+    assert_eq!(payloads[0]["reason"], "failed");
+    assert!(payloads[0]["error"]
+        .as_str()
+        .is_some_and(|error| error.contains("upstream failed")));
+    assert!(payloads[0]["working_dir"].as_str().is_some());
+    Ok(())
+}
+
 /// Plugin fixture that can register several events at once, each with its own
 /// matcher and script, and read back the JSON payloads a script recorded.
 struct RecordingHookEnv {

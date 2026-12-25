@@ -57,6 +57,8 @@ pub enum HookEvent {
     PreToolUseResult,
     PostToolUse,
     PostToolUseFailure,
+    PermissionRequest,
+    Notification,
     SessionStart,
     SessionEnd,
     UserPromptSubmit,
@@ -74,6 +76,8 @@ impl HookEvent {
             HookEvent::PreToolUseResult => "PreToolUseResult",
             HookEvent::PostToolUse => "PostToolUse",
             HookEvent::PostToolUseFailure => "PostToolUseFailure",
+            HookEvent::PermissionRequest => "PermissionRequest",
+            HookEvent::Notification => "Notification",
             HookEvent::SessionStart => "SessionStart",
             HookEvent::SessionEnd => "SessionEnd",
             HookEvent::UserPromptSubmit => "UserPromptSubmit",
@@ -91,6 +95,8 @@ impl HookEvent {
             "PreToolUseResult" => HookEvent::PreToolUseResult,
             "PostToolUse" => HookEvent::PostToolUse,
             "PostToolUseFailure" => HookEvent::PostToolUseFailure,
+            "PermissionRequest" => HookEvent::PermissionRequest,
+            "Notification" => HookEvent::Notification,
             "SessionStart" => HookEvent::SessionStart,
             "SessionEnd" => HookEvent::SessionEnd,
             "UserPromptSubmit" => HookEvent::UserPromptSubmit,
@@ -102,6 +108,37 @@ impl HookEvent {
             _ => return None,
         })
     }
+}
+
+impl HookEvent {
+    fn supports_background(self) -> bool {
+        !matches!(
+            self,
+            HookEvent::PreToolUse
+                | HookEvent::PreToolUseResult
+                | HookEvent::SessionStart
+                | HookEvent::SessionEnd
+                | HookEvent::UserPromptSubmit
+                | HookEvent::Stop
+        )
+    }
+}
+
+/// Why a turn stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+/// A hook payload's `reason`: a typed stop outcome, or event-specific text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum HookReason {
+    Stop(StopReason),
+    Text(String),
 }
 
 impl std::fmt::Display for HookEvent {
@@ -129,6 +166,8 @@ struct RawCommandAction {
     command: String,
     #[serde(default)]
     timeout: Option<u64>,
+    #[serde(default, rename = "async")]
+    background: bool,
     #[serde(default, deserialize_with = "deserialize_present_on_failure")]
     on_failure: Option<Value>,
 }
@@ -203,6 +242,7 @@ enum LoadedAction {
     Command {
         command: String,
         timeout: Duration,
+        background: bool,
         on_failure: OnFailure,
     },
 }
@@ -225,6 +265,9 @@ impl LoadedAction {
 pub struct HookContext {
     pub event: String,
     pub session_id: String,
+    /// Set when this hook belongs to a subagent session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     pub matcher_context: Option<String>,
     /// Stable identifier for one tool call, the same value goose records as
     /// `gen_ai.tool.call.id`. Correlates the pre and post events of a single
@@ -237,9 +280,12 @@ pub struct HookContext {
     pub tool_input: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_output: Option<Value>,
-    /// `PostToolUseFailure` only: why the call failed.
+    /// Why a call or turn failed, on `PostToolUseFailure` and `Stop`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// `Notification` only: what the notification asks the person for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notification_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -256,9 +302,13 @@ pub struct HookContext {
     /// `PreToolUseResult` on deny only: the plugin that denied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_by: Option<String>,
-    /// `PreToolUseResult` on deny only: the reason the plugin gave.
+    /// A denial reason on `PreToolUseResult`, why a session ended, or a typed
+    /// stop outcome on `Stop`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<HookReason>,
+    /// SessionStart only: startup, resume, clear, compact or fork.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl HookContext {
@@ -266,12 +316,14 @@ impl HookContext {
         Self {
             event: event.to_string(),
             session_id: session_id.into(),
+            parent_session_id: None,
             matcher_context: None,
             tool_call_id: None,
             tool_name: None,
             tool_input: None,
             tool_output: None,
             error: None,
+            notification_type: None,
             message: None,
             last_assistant_message: None,
             working_dir: None,
@@ -279,7 +331,13 @@ impl HookContext {
             policy_evaluated: None,
             blocked_by: None,
             reason: None,
+            source: None,
         }
+    }
+
+    pub fn with_parent_session_id(mut self, parent_session_id: impl Into<String>) -> Self {
+        self.parent_session_id = Some(parent_session_id.into());
+        self
     }
 
     pub fn with_tool(mut self, tool_name: impl Into<String>, tool_input: Option<Value>) -> Self {
@@ -320,6 +378,26 @@ impl HookContext {
         self
     }
 
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(HookReason::Text(reason.into()));
+        self
+    }
+
+    pub fn with_stop_reason(mut self, reason: StopReason) -> Self {
+        self.reason = Some(HookReason::Stop(reason));
+        self
+    }
+
+    pub fn with_notification_type(mut self, notification_type: impl Into<String>) -> Self {
+        self.notification_type = Some(notification_type.into());
+        self
+    }
+
     pub fn with_tool_call_id(mut self, tool_call_id: impl Into<String>) -> Self {
         self.tool_call_id = Some(tool_call_id.into());
         self
@@ -337,7 +415,7 @@ impl HookContext {
             HookDecision::Deny { reason, plugin } => {
                 self.decision = Some("deny".to_string());
                 self.blocked_by = Some(plugin.clone());
-                self.reason = Some(reason.clone());
+                self.reason = Some(HookReason::Text(reason.clone()));
             }
         }
         PreToolUseResultPayload {
@@ -581,7 +659,10 @@ impl HookManager {
 
             for action in &rule.actions {
                 let LoadedAction::Command {
-                    command, timeout, ..
+                    command,
+                    timeout,
+                    background,
+                    ..
                 } = action;
                 debug!(
                     plugin = %rule.plugin_name,
@@ -589,30 +670,64 @@ impl HookManager {
                     command = %command,
                     "Running plugin hook",
                 );
-                let res = self
-                    .run_action(event, session_id, rule, command, payload, *timeout)
-                    .await
-                    .and_then(|run| {
-                        if run.output.status.success() {
-                            Ok(())
-                        } else {
-                            anyhow::bail!(
-                                "hook `{command}` exited with {:?}: {}",
-                                run.output.status.code(),
-                                String::from_utf8_lossy(&run.output.stderr).trim()
+                if *background && event.supports_background() {
+                    let manager = self.clone();
+                    let rule = rule.clone();
+                    let command = command.clone();
+                    let payload = payload.to_string();
+                    let session_id = session_id.to_string();
+                    let timeout = *timeout;
+                    tokio::spawn(async move {
+                        manager
+                            .run_logged_action(
+                                event,
+                                &session_id,
+                                &rule,
+                                &command,
+                                &payload,
+                                timeout,
                             )
-                        }
+                            .await;
                     });
-                if let Err(err) = res {
-                    warn!(
-                        plugin = %rule.plugin_name,
-                        event = %event,
-                        command = %command,
-                        error = %err,
-                        "Plugin hook failed",
-                    );
+                    continue;
                 }
+                self.run_logged_action(event, session_id, rule, command, payload, *timeout)
+                    .await
             }
+        }
+    }
+
+    async fn run_logged_action(
+        &self,
+        event: HookEvent,
+        session_id: &str,
+        rule: &LoadedRule,
+        command: &str,
+        payload: &str,
+        timeout: Duration,
+    ) {
+        let res = self
+            .run_action(event, session_id, rule, command, payload, timeout)
+            .await
+            .and_then(|run| {
+                if run.output.status.success() {
+                    Ok(())
+                } else {
+                    anyhow::bail!(
+                        "hook `{command}` exited with {:?}: {}",
+                        run.output.status.code(),
+                        String::from_utf8_lossy(&run.output.stderr).trim()
+                    )
+                }
+            });
+        if let Err(err) = res {
+            warn!(
+                plugin = %rule.plugin_name,
+                event = %event,
+                command = %command,
+                error = %err,
+                "Plugin hook failed",
+            );
         }
     }
 
@@ -623,19 +738,34 @@ impl HookManager {
     /// contribute banner lines. Non-JSON stdout or missing `"banner"` field
     /// is silently ignored (backwards compatible).
     pub async fn emit_collecting_banners(&self, event: HookEvent, ctx: HookContext) -> Vec<String> {
-        let mut banners = Vec::new();
+        self.emit_collecting(event, ctx, "banner").await
+    }
+
+    /// Collect non-empty additional_context strings from successful hook
+    /// output, as returned by the portable hooks contract on UserPromptSubmit.
+    pub async fn emit_collecting_context(&self, event: HookEvent, ctx: HookContext) -> Vec<String> {
+        self.emit_collecting(event, ctx, "additional_context").await
+    }
+
+    async fn emit_collecting(
+        &self,
+        event: HookEvent,
+        ctx: HookContext,
+        field: &str,
+    ) -> Vec<String> {
+        let mut collected = Vec::new();
         let Some(rules) = self.rules.get(&event) else {
-            return banners;
+            return collected;
         };
         if rules.is_empty() {
-            return banners;
+            return collected;
         }
 
         let payload = match serde_json::to_string(&ctx) {
             Ok(s) => s,
             Err(err) => {
                 warn!(event = %event, error = %err, "Failed to serialize hook context");
-                return banners;
+                return collected;
             }
         };
 
@@ -655,13 +785,14 @@ impl HookManager {
                     plugin = %rule.plugin_name,
                     event = %event,
                     command = %command,
-                    "Running plugin hook (banner-collecting)",
+                    field,
+                    "Running plugin hook (collecting output)",
                 );
                 match run_command_hook(command, &rule.plugin_root, &payload, *timeout).await {
                     Ok(run) if run.output.status.success() => {
                         let stdout = String::from_utf8_lossy(&run.output.stdout);
-                        if let Some(banner) = extract_banner(stdout.trim()) {
-                            banners.push(banner);
+                        if let Some(value) = extract_json_string(stdout.trim(), field) {
+                            collected.push(value);
                         }
                     }
                     Ok(run) => {
@@ -687,7 +818,7 @@ impl HookManager {
             }
         }
 
-        banners
+        collected
     }
 
     /// Like [`Self::emit`], but stops at the first rule that denies the event
@@ -723,6 +854,7 @@ impl HookManager {
                 command,
                 timeout,
                 on_failure,
+                ..
             } = action;
             let (verdict, evaluated, already_logged) = match self
                 .run_action(event, &ctx.session_id, rule, command, &payload, *timeout)
@@ -882,18 +1014,22 @@ fn apply_verdict(verdict: HookVerdict, on_failure: OnFailure, event: HookEvent) 
     }
 }
 
-fn extract_banner(stdout: &str) -> Option<String> {
+fn extract_json_string(stdout: &str, field: &str) -> Option<String> {
     if !stdout.starts_with('{') {
         return None;
     }
 
-    #[derive(Deserialize)]
-    struct BannerResp {
-        banner: Option<String>,
-    }
+    let parsed: Value = serde_json::from_str(stdout).ok()?;
+    parsed
+        .get(field)?
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
 
-    let parsed: BannerResp = serde_json::from_str(stdout).ok()?;
-    parsed.banner.filter(|b| !b.is_empty())
+#[cfg(test)]
+fn extract_banner(stdout: &str) -> Option<String> {
+    extract_json_string(stdout, "banner")
 }
 
 fn classify_run(run: &HookRun) -> HookVerdict {
@@ -1020,6 +1156,7 @@ fn load_hooks_file(
                 actions.push(LoadedAction::Command {
                     command: action.command,
                     timeout,
+                    background: action.background,
                     on_failure,
                 });
             }
@@ -2250,5 +2387,87 @@ mod tests {
             .await;
 
         assert!(banners.is_empty());
+    }
+
+    #[tokio::test]
+    async fn emit_collecting_context_returns_each_additional_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hooks = r#"{"hooks":{"UserPromptSubmit":[{"hooks":[
+            {"type":"command","command":"printf '{\"additional_context\":\"first\"}'"},
+            {"type":"command","command":"printf '{\"additional_context\":\"second\"}'"},
+            {"type":"command","command":"echo not-json"},
+            {"type":"command","command":"printf '{\"banner\":\"ignored\"}'"}
+        ]}]}}"#;
+        let root = write_plugin(tmp.path(), "p", hooks);
+        let mgr = make_manager(vec![DiscoveredPlugin {
+            name: "p".into(),
+            root,
+            scope: PluginScope::User,
+        }]);
+
+        let context = mgr
+            .emit_collecting_context(
+                HookEvent::UserPromptSubmit,
+                HookContext::new(HookEvent::UserPromptSubmit, "s"),
+            )
+            .await;
+
+        assert_eq!(context, vec!["first", "second"]);
+    }
+
+    #[tokio::test]
+    async fn async_observation_hooks_run_without_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hooks = r#"{"hooks":{"PostToolUse":[{"hooks":[{
+            "type":"command",
+            "command":"sleep 0.3; printf ran > \"$PLUGIN_ROOT/async.marker\"",
+            "async":true
+        }]}]}}"#;
+        let root = write_plugin(tmp.path(), "p", hooks);
+        let mgr = make_manager(vec![DiscoveredPlugin {
+            name: "p".into(),
+            root: root.clone(),
+            scope: PluginScope::User,
+        }]);
+        let marker = root.join("async.marker");
+
+        mgr.emit(
+            HookEvent::PostToolUse,
+            HookContext::new(HookEvent::PostToolUse, "s"),
+        )
+        .await;
+
+        assert!(!marker.exists(), "the hook should still be sleeping");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the background hook should finish");
+    }
+
+    #[tokio::test]
+    async fn blocking_events_ignore_async() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hooks = r#"{"hooks":{"PreToolUse":[{"hooks":[{
+            "type":"command",
+            "command":"printf ran > \"$PLUGIN_ROOT/pre.marker\"",
+            "async":true
+        }]}]}}"#;
+        let root = write_plugin(tmp.path(), "p", hooks);
+        let mgr = make_manager(vec![DiscoveredPlugin {
+            name: "p".into(),
+            root: root.clone(),
+            scope: PluginScope::User,
+        }]);
+
+        mgr.emit(
+            HookEvent::PreToolUse,
+            HookContext::new(HookEvent::PreToolUse, "s"),
+        )
+        .await;
+
+        assert!(root.join("pre.marker").exists());
     }
 }

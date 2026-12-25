@@ -14,7 +14,7 @@ use oi_kit_agent::max_turns::MAX_TURNS_MESSAGE;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::calculator_extension::{delayed_value, value, CalculatorExtension, ADD};
+use super::calculator_extension::{delayed_value, value, CalculatorExtension, ADD, REQUEST_VALUE};
 use super::dummy_api::{ApiCall, DummyApi, ProviderFeatures};
 use super::pipeline::calculator_extension;
 use crate::acp::server::AcpConnection;
@@ -396,6 +396,138 @@ async fn state_machine_confirmation_through_agent_resumes_tool_call() -> Result<
         1
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn permission_requests_emit_hooks() -> Result<()> {
+    let (hooks, _hook_dir, hook_log_path) = hook_log(&["PermissionRequest"], 0)?;
+    let (services, api, session_id, _calculator, temp_dir) = agent_with_calculator(hooks).await?;
+    api.on("add one").call(ADD, value(1));
+    api.on("result: 1").reply("done");
+
+    let session_config = SessionConfig {
+        id: session_id.clone(),
+        schedule_id: None,
+        max_turns: Some(2),
+    };
+    let mut stream = services
+        .reply(
+            Message::user().with_text("add one"),
+            session_config.clone(),
+            Some(CancellationToken::new()),
+        )
+        .await?;
+    let mut confirmation = None;
+    while let Some(event) = stream.next().await {
+        let AgentEvent::Message(message) = event? else {
+            continue;
+        };
+        if let Some(id) = confirmation_ids(std::slice::from_ref(&message)).pop() {
+            confirmation = Some(id);
+            break;
+        }
+    }
+    let confirmation = confirmation.expect("calculator tool should request permission");
+    wait_for_hook_event(&hook_log_path, "PermissionRequest").await?;
+
+    services
+        .submit_tool_confirmation(&session_config.id, &confirmation, Permission::AllowOnce)
+        .await?;
+    while let Some(event) = stream.next().await {
+        event?;
+    }
+
+    let payloads = hook_payloads(&hook_log_path);
+    let events: Vec<_> = payloads
+        .iter()
+        .map(|payload| payload["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(events, ["PermissionRequest"]);
+    let working_dir = temp_dir.path().to_string_lossy();
+    let request = &payloads[0];
+    assert_eq!(request["session_id"], session_id.as_str());
+    assert_eq!(request["tool_name"], ADD);
+    assert_eq!(request["tool_input"]["value"], 1);
+    assert_eq!(request["working_dir"], working_dir.as_ref());
+    assert!(request["tool_call_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+    assert!(request.get("parent_session_id").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn elicitation_requests_emit_notification_hooks() -> Result<()> {
+    let (hooks, _hook_dir, hook_log_path) = hook_log(&["Notification"], 0)?;
+    let (services, api, session_id, _calculator, temp_dir) = agent_with_calculator(hooks).await?;
+    services
+        .update_goose_mode(GooseMode::Auto, &session_id)
+        .await?;
+    api.on("ask a value").call(REQUEST_VALUE, json!({}));
+    api.on("result: 7").reply("done");
+
+    let session_config = SessionConfig {
+        id: session_id.clone(),
+        schedule_id: None,
+        max_turns: Some(2),
+    };
+    let mut stream = services
+        .reply(
+            Message::user().with_text("ask a value"),
+            session_config.clone(),
+            Some(CancellationToken::new()),
+        )
+        .await?;
+    let mut elicitation = None;
+    while let Some(event) = stream.next().await {
+        let AgentEvent::Message(message) = event? else {
+            continue;
+        };
+        for content in &message.content {
+            let MessageContent::ActionRequired(action) = content else {
+                continue;
+            };
+            if let ActionRequiredData::Elicitation { id, .. } = &action.data {
+                elicitation = Some(id.clone());
+            }
+        }
+        if elicitation.is_some() {
+            break;
+        }
+    }
+    let elicitation = elicitation.expect("calculator tool should request input");
+    wait_for_hook_event(&hook_log_path, "Notification").await?;
+
+    let response =
+        Message::user().with_content(MessageContent::action_required_elicitation_response(
+            elicitation,
+            value(7),
+            rmcp::model::ElicitationAction::Accept,
+        ));
+    let mut response_stream = services
+        .reply(response, session_config.clone(), None)
+        .await?;
+    while let Some(event) = response_stream.next().await {
+        event?;
+    }
+    while let Some(event) = stream.next().await {
+        event?;
+    }
+
+    let payloads = hook_payloads(&hook_log_path);
+    let events: Vec<_> = payloads
+        .iter()
+        .map(|payload| payload["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(events, ["Notification"]);
+    let working_dir = temp_dir.path().to_string_lossy();
+    let request = &payloads[0];
+    assert_eq!(request["session_id"], session_id.as_str());
+    assert_eq!(request["notification_type"], "elicitation_dialog");
+    assert_eq!(request["message"], "What value should I use?");
+    assert_eq!(request["working_dir"], working_dir.as_ref());
+    assert!(request.get("parent_session_id").is_none());
     Ok(())
 }
 
@@ -928,12 +1060,54 @@ async fn a_subagent_runs_the_parents_hooks_and_is_released_when_it_finishes() ->
         panic!("expected one shell call through the hook, got {subagent_shell_calls:?}");
     };
     assert_ne!(subagent_id, &session_id);
+    let working_dir = services
+        .session_manager
+        .get_session(&session_id, false)
+        .await?
+        .working_dir
+        .to_string_lossy()
+        .into_owned();
+    for payload in payloads
+        .iter()
+        .filter(|payload| payload["session_id"] == subagent_id.as_str())
+    {
+        assert_eq!(payload["parent_session_id"], session_id.as_str());
+        assert_eq!(payload["working_dir"], working_dir);
+    }
     assert_eq!(
         sessions_where("SessionEnd", None),
         std::slice::from_ref(subagent_id)
     );
     assert!(!services.tracks_confirmations_for(subagent_id));
     assert!(services.scope_tools(subagent_id).await.configs().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_hooks_carry_source_reason_and_working_dir() -> Result<()> {
+    let (hooks, _hook_dir, hook_log_path) = hook_log(&["SessionStart", "SessionEnd"], 0)?;
+    let (services, _api, session_id, temp_dir) = agent_with_hooks(hooks).await?;
+
+    services
+        .emit_session_start(&session_id, Some("resume"))
+        .await?;
+    services.emit_session_end(&session_id, Some("clear")).await;
+
+    let payloads = hook_payloads(&hook_log_path);
+    let events: Vec<_> = payloads
+        .iter()
+        .map(|payload| payload["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(events, ["SessionStart", "SessionEnd"]);
+    assert_eq!(payloads[0]["source"], "resume");
+    assert_eq!(payloads[1]["reason"], "clear");
+    let working_dir = temp_dir.path().to_string_lossy();
+    assert!(payloads
+        .iter()
+        .all(|payload| payload["working_dir"] == working_dir.as_ref()));
+    assert!(payloads
+        .iter()
+        .all(|payload| payload["session_id"] == session_id.as_str()));
     Ok(())
 }
 
@@ -971,6 +1145,13 @@ async fn reply_and_steer_fire_the_prompt_hook_when_they_accept_input() -> Result
     assert!(hook_payloads(&hook_log_path)
         .iter()
         .all(|payload| payload["working_dir"] == working_dir.as_str()));
+    let session_start = hook_payloads(&hook_log_path)
+        .into_iter()
+        .find(|payload| {
+            payload["session_id"] == session_id.as_str() && payload["event"] == "SessionStart"
+        })
+        .expect("SessionStart should be reported");
+    assert_eq!(session_start["source"], "startup");
     assert_eq!(
         hook_events(&hook_log_path, &session_id),
         [
@@ -1010,6 +1191,19 @@ async fn a_subagent_fires_the_prompt_hooks_for_its_task_and_each_resume() -> Res
         .into_iter()
         .find(|id| id != &session_id)
         .expect("the subagent fired the prompt hook");
+    let working_dir = services
+        .session_manager
+        .get_session(&session_id, false)
+        .await?
+        .working_dir
+        .to_string_lossy()
+        .into_owned();
+    assert!(hook_payloads(&hook_log_path).iter().any(|payload| {
+        payload["session_id"] == subagent_id.as_str()
+            && payload["event"] == "SessionStart"
+            && payload["parent_session_id"] == session_id.as_str()
+            && payload["working_dir"] == working_dir.as_str()
+    }));
     api.on("resume the helper").call(
         "delegate",
         json!({ "resume": subagent_id, "instructions": "now list the colors" }),
@@ -1334,6 +1528,19 @@ fn hook_payloads(log: &std::path::Path) -> Vec<serde_json::Value> {
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect()
+}
+
+async fn wait_for_hook_event(log: &std::path::Path, event: &str) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !hook_payloads(log)
+            .iter()
+            .any(|payload| payload["event"] == event)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for the {event} hook"))
 }
 
 fn hook_events(log: &std::path::Path, session_id: &str) -> Vec<String> {

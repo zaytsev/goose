@@ -99,7 +99,7 @@ pub struct Identifier {
         alias = "id",
         value_name = "SESSION_ID",
         help = "Session ID (e.g., '20250921_143022')",
-        long_help = "Specify a session by ID. With goose session or goose run, must be used with --resume."
+        long_help = "Specify a session by ID. With goose session or goose run, names a new session or picks the session to resume when used with --resume."
     )]
     pub session_id: Option<String>,
 
@@ -419,11 +419,26 @@ async fn get_or_create_session_id(
     no_session: bool,
     goose_mode: GooseMode,
 ) -> Result<Option<String>> {
+    get_or_create_session_id_on(
+        &SessionManager::instance(),
+        identifier,
+        resume,
+        no_session,
+        goose_mode,
+    )
+    .await
+}
+
+async fn get_or_create_session_id_on(
+    session_manager: &SessionManager,
+    identifier: Option<Identifier>,
+    resume: bool,
+    no_session: bool,
+    goose_mode: GooseMode,
+) -> Result<Option<String>> {
     if no_session {
         return Ok(None);
     }
-
-    let session_manager = SessionManager::instance();
 
     let resolved_id = if resume {
         let Some(id) = identifier else {
@@ -469,20 +484,32 @@ async fn get_or_create_session_id(
             return Ok(Some(session.id));
         };
 
-        if id.session_id.is_some() {
-            return Err(anyhow::anyhow!("Cannot use --session-id without --resume"));
-        }
-
+        let provided_id = id.session_id;
         let has_user_provided_name = id.name.is_some();
         let name = id.name.unwrap_or_else(|| "CLI Session".to_string());
-        let session = session_manager
-            .create_session(
-                std::env::current_dir()?,
-                name.clone(),
-                SessionType::User,
-                goose_mode,
-            )
-            .await?;
+        let session = match provided_id {
+            Some(session_id) => {
+                session_manager
+                    .create_session_with_id(
+                        &session_id,
+                        std::env::current_dir()?,
+                        name.clone(),
+                        SessionType::User,
+                        goose_mode,
+                    )
+                    .await?
+            }
+            None => {
+                session_manager
+                    .create_session(
+                        std::env::current_dir()?,
+                        name.clone(),
+                        SessionType::User,
+                        goose_mode,
+                    )
+                    .await?
+            }
+        };
 
         if has_user_provided_name {
             session_manager
@@ -1987,17 +2014,6 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         "Session started"
     );
 
-    if let Some(Identifier {
-        session_id: Some(_),
-        ..
-    }) = &identifier
-    {
-        if !resume {
-            eprintln!("Error: --session-id can only be used with --resume flag");
-            std::process::exit(1);
-        }
-    }
-
     let goose_mode = Config::global().get_goose_mode().unwrap_or_default();
     let mut session_id = get_or_create_session_id(identifier, resume, false, goose_mode).await?;
 
@@ -2234,17 +2250,6 @@ async fn handle_run_command(
     let Some((input_config, recipe)) = parsed else {
         return Ok(());
     };
-
-    if let Some(Identifier {
-        session_id: Some(_),
-        ..
-    }) = &identifier
-    {
-        if !run_behavior.resume {
-            eprintln!("Error: --session-id can only be used with --resume flag");
-            std::process::exit(1);
-        }
-    }
 
     let goose_mode = Config::global().get_goose_mode().unwrap_or_default();
     let session_id = get_or_create_session_id(
@@ -3122,6 +3127,61 @@ mod tests {
             }
             _ => panic!("expected session command"),
         }
+    }
+
+    #[test]
+    fn new_session_accepts_a_session_id() {
+        let cli = Cli::try_parse_from(["goose", "session", "--session-id", "pinrail-session-1"])
+            .expect("a new session should accept an explicit id");
+
+        match cli.command {
+            Some(Command::Session {
+                identifier, resume, ..
+            }) => {
+                assert!(!resume);
+                assert_eq!(
+                    identifier.and_then(|id| id.session_id).as_deref(),
+                    Some("pinrail-session-1")
+                );
+            }
+            _ => panic!("expected session command"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_session_is_created_with_the_requested_session_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manager = SessionManager::new(dir.path().to_path_buf());
+        let identifier = Identifier {
+            name: None,
+            session_id: Some("pinrail-session-1".to_string()),
+            path: None,
+        };
+
+        let id = get_or_create_session_id_on(
+            &manager,
+            Some(identifier.clone()),
+            false,
+            false,
+            GooseMode::Auto,
+        )
+        .await?;
+
+        assert_eq!(id.as_deref(), Some("pinrail-session-1"));
+        assert_eq!(
+            manager.get_session("pinrail-session-1", false).await?.id,
+            "pinrail-session-1"
+        );
+        assert!(get_or_create_session_id_on(
+            &manager,
+            Some(identifier),
+            false,
+            false,
+            GooseMode::Auto,
+        )
+        .await
+        .is_err());
+        Ok(())
     }
 
     #[test]

@@ -202,7 +202,7 @@ Your existing sessions are automatically imported to the database. Legacy `.json
 Start or resume interactive chat sessions.
 
 **Basic Options:**
-- **`--session-id <session_id>`**: Specify a session by its ID (e.g., '20251108_1')
+- **`--session-id <session_id>`**: Specify a session by its ID (e.g., '20251108_1'). Names a new session, or resumes an existing one when used with `--resume`.
 - **`-n, --name <name>`**: Give the session a name
 - **`--path <path>`**: Legacy parameter for specifying session by file path
 - **`-r, --resume`**: Resume a previous session
@@ -223,6 +223,7 @@ Start or resume interactive chat sessions.
 ```bash
 # Start a basic session
 goose session -n my-project
+goose session --session-id my-session
 
 # Resume a previous session
 goose session --resume -n my-project

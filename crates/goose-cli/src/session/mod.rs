@@ -265,6 +265,7 @@ pub struct CliSession {
     edit_mode: Option<EditMode>,
     output_format: String,
     stats: bool,
+    start_source: Option<String>,
     /// Background extension loader; drained exclusively by
     /// [`CliSession::ensure_extensions_loaded`], the session's single loading
     /// gate.
@@ -352,6 +353,7 @@ impl CliSession {
             edit_mode,
             output_format,
             stats,
+            start_source: None,
             extension_loading,
             loading_announced: false,
         }
@@ -601,7 +603,10 @@ impl CliSession {
 
     /// Start an interactive session, optionally with an initial message
     pub async fn interactive(&mut self, prompt: Option<String>) -> Result<()> {
-        let banners = self.services.emit_session_start(&self.session_id).await?;
+        let banners = self
+            .services
+            .emit_session_start(&self.session_id, self.start_source.as_deref())
+            .await?;
         if !banners.is_empty() {
             output::display_banner(&banners);
         }
@@ -610,7 +615,7 @@ impl CliSession {
         let result = self.run_interactive(prompt).await;
 
         self.services
-            .emit_hook(goose::hooks::HookEvent::SessionEnd, &self.session_id)
+            .emit_session_end(&self.session_id, Some("exited"))
             .await;
 
         if result.is_ok() {
@@ -1148,6 +1153,9 @@ impl CliSession {
         }
 
         self.messages.clear();
+        self.services
+            .emit_session_start(&self.session_id, Some("clear"))
+            .await?;
         tracing::info!("Chat context cleared by user.");
         output::render_message(
             &Message::assistant().with_text("Chat context cleared.\n"),
@@ -1187,13 +1195,16 @@ impl CliSession {
             .is_empty();
 
         self.services
-            .emit_hook(goose::hooks::HookEvent::SessionEnd, &self.session_id)
+            .emit_session_end(&self.session_id, Some("clear"))
             .await;
 
         self.services.release_session(&self.session_id).await;
 
         self.session_id = new_session_id;
         self.messages.clear();
+        self.services
+            .emit_session_start(&self.session_id, Some("startup"))
+            .await?;
 
         let mode = self
             .services
@@ -1348,6 +1359,9 @@ impl CliSession {
             self.process_agent_response(true, CancellationToken::default())
                 .await?;
             output::hide_thinking();
+            self.services
+                .emit_session_start(&self.session_id, Some("compact"))
+                .await?;
         } else {
             println!("{}", console::style("Compaction cancelled.").yellow());
         }
@@ -1361,7 +1375,7 @@ impl CliSession {
             .process_message(message, CancellationToken::default(), false)
             .await;
         self.services
-            .emit_hook(goose::hooks::HookEvent::SessionEnd, &self.session_id)
+            .emit_session_end(&self.session_id, Some("exited"))
             .await;
         result?;
         Ok(())
